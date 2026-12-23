@@ -22,6 +22,12 @@
 #
 # GitHub also disables scheduled workflows after 60 days without repository
 # activity; re-enable it from the Actions tab if that happens.
+#
+# The ping is non-fatal. Render's free-tier router intermittently answers
+# 429 (x-render-routing: hibernate-rate-limited) when it throttles wake-ups,
+# and occasionally 503 during incidents; a cold start can also time out.
+# Those outcomes are logged as warnings so a refused wake-up does not fail
+# the scheduled run and email a workflow failure.
 name: Keep API warm
 
 on:
@@ -45,9 +51,23 @@ jobs:
         run: |
           # --max-time 90 because a cold start legitimately takes ~33s; the
           # retries cover Render returning 502 while the container boots
-          # (and a paused database answering 503).
-          curl --fail --show-error --silent \
-               --retry 3 --retry-delay 10 --retry-all-errors \
-               --max-time 90 \
-               -o /dev/null -w 'status=%{http_code} time=%{time_total}s\n' \
-               https://gambrole-api-sg.onrender.com/readyz
+          # (and a paused database answering 503). No --fail: a 429/503 or
+          # timeout is logged below and must not fail this best-effort job.
+          set +e
+          result=$(
+            curl --show-error --silent \
+                 --retry 3 --retry-delay 10 --retry-all-errors \
+                 --max-time 90 \
+                 -o /dev/null -w 'status=%{http_code} time=%{time_total}s' \
+                 https://gambrole-api-sg.onrender.com/readyz
+          )
+          curl_exit=$?
+          set -e
+          echo "${result} curl_exit=${curl_exit}"
+          status="${result#status=}"
+          status="${status%% *}"
+          if [ "$curl_exit" -eq 0 ] && [ "$status" = "200" ]; then
+            echo "Keep-warm ping succeeded."
+          else
+            echo "::warning title=Keep-warm ping unsuccessful::${result} curl_exit=${curl_exit}. Render may be rate-limiting wake-ups (429), returning 503, or still starting."
+          fi
